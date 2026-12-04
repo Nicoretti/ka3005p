@@ -1,6 +1,6 @@
 [package]
 name = "ka3005p"
-version = "0.7.0"
+version = "0.7.1"
 authors = [
     "Nicola Coretti <nico.coretti@gmail.com>", 
     "Daniel Hartig <daniel-hartig@gmx.de>",
@@ -11,7 +11,6 @@ autobins = false
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 description = "cli tool to remote control a ka3005p power supply"
-homepage = "https://github.com/Nicoretti/ka3005p"
 repository = "https://github.com/Nicoretti/ka3005p"
 keywords = ["power-supply", "remote-control", "serial", "ka3000", "ka3005p"]
 categories = ["command-line-utilities"]

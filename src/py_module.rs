@@ -34,7 +34,12 @@ impl From<Error> for Ka3005pError {
     }
 }
 
-#[pyclass]
+// unsendable: the serial port handle (Box<dyn SerialPort>) is not Sync, which
+// pyo3 >= 0.23 requires for a plain #[pyclass]. With unsendable, a PowerSupply
+// may only be used from the Python thread that created it; using it from another
+// thread raises pyo3_runtime.PanicException (a BaseException, not an Exception)
+// instead of racing on the port.
+#[pyclass(unsendable)]
 /// Represents a power supply device.
 struct PowerSupply {
     inner: Ka3005p,

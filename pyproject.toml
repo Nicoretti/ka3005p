@@ -28,6 +28,6 @@ dynamic = ["version"]
 dev = ["pytest", "maturin_import_hook"]
 
 [tool.maturin]
-pythonj-source = "python"
+python-source = "python"
 features = ["pyo3/extension-module", "python_module"]
 

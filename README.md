@@ -1,4 +1,4 @@
-![Rust](https://github.com/Nicoretti/ka3005p/workflows/Rust/badge.svg)
+[![CI](https://github.com/Nicoretti/ka3005p/actions/workflows/ci.yml/badge.svg)](https://github.com/Nicoretti/ka3005p/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/ka3005p.svg)](https://crates.io/crates/ka3005p)
 [![documentation](https://docs.rs/ka3005p/badge.svg)](https://docs.rs/ka3005p)
 ![Crates.io](https://img.shields.io/crates/d/ka3005p)
@@ -81,6 +81,79 @@ If you wish to build the gnu versions you will need to download the libudev depe
 ```bash
 sudo apt install libudev-dev
 ```
+
+On Windows, `cargo build --release` (MSVC toolchain) builds `target\release\ka3005p.exe`;
+no extra dependency is needed.
+
+## Python bindings
+The Python module is built from this repository with [maturin](https://www.maturin.rs)
+inside a **virtual environment (venv)** in `.venv/`: maturin and the module are installed
+into the venv only, never into the system Python. Step-by-step instructions for
+Windows and Linux: [python/README.md — Building from Source](python/README.md#building-from-source).
+
+## Smoke tests
+`scripts/smoke_test.py` (Python 3.8+, standard library only) runs elementary checks
+against a built CLI and, with `--python`, the installed Python module.
+
+**Without hardware** — what CI runs: version, help, `list`, exit code 2 on bad usage,
+exit code 1 and no panic for a missing device; with `--python` also import,
+`list_power_supplies()` and a catchable `Exception` for a missing device.
+
+```bash
+cargo build --release
+python scripts/smoke_test.py --cli target/release/ka3005p --python      # Windows: ka3005p.exe
+```
+
+**With hardware** — add `--device <port>` (e.g. `COM5`, `/dev/ttyACM0`; `ka3005p list` shows it).
+This additionally reads the status, sets the voltage and current **setpoints** to test values,
+reads them back and restores the originals. **The output must be off**: the test refuses to
+run (exit code 2) if it is on, and never switches it on. Still, disconnect any load first.
+
+```bash
+python scripts/smoke_test.py --cli target/release/ka3005p --python --device /dev/ttyACM0
+```
+
+The last line says whether hardware was tested: `hardware: RUN on <port>` or
+`hardware: NOT RUN`. Exit code 0 = all passed, 1 = a check failed, 2 = usage or precondition.
+
+## Continuous integration
+`.github/workflows/ci.yml` runs on pushes to `master`/`main`, on pull requests and on demand
+(Actions tab, *Run workflow*):
+
+1. **lint** — `cargo fmt --check`, `cargo clippy -D warnings` (with and without the Python module).
+2. **build + smoke test** — on native GitHub-hosted runners, each with unit tests, release CLI,
+   Python wheel, wheel install and the smoke test **without hardware**:
+
+   | | x64 (AMD64) | arm64 |
+   | :--- | :--- | :--- |
+   | Linux | `ubuntu-24.04` | `ubuntu-24.04-arm` |
+   | Windows | `windows-latest` | `windows-11-arm` |
+   | macOS | `macos-15-intel` | `macos-15-intel`, cross-built (temporary, see below) |
+
+   **Temporary (since 2026-12):** GitHub's Apple Silicon runners currently do not pick up
+   jobs ([runner-images#15291](https://github.com/actions/runner-images/issues/15291)), so the
+   macOS arm64 build is cross-compiled on Intel and checked for its architecture, but **not
+   executed**. The native arm64 smoke test is the opt-in job `macos-arm64-native`: set the
+   repository variable `MACOS_ARM64_RUNNER` to `macos-15` to run it. `ci.yml` says how to revert.
+
+3. **macOS universal** — combines both macOS CLI builds with `lipo` into one binary for
+   x64 + arm64 and smoke-tests it.
+4. **package** — `scripts/make_release_page.py` gives the files user-facing names
+   (`ka3005p-<version>-windows-x64.exe`, `…-macos-universal`, …), writes `SHA256SUMS.txt`
+   and **`DOWNLOADS.md`**: one page with a "which file do I need" table and install / usage
+   instructions. The page is shown on the run's summary page, and everything is uploaded as
+   one artifact `ka3005p-<version>-all-platforms` (kept 14 days).
+
+**Releasing:** push a tag — any tag; it decides what is released and names the release.
+The package job then creates the GitHub Release with all files and uses `DOWNLOADS.md` as
+the release text. The file names, the wheels and `ka3005p --version` carry the version from
+`Cargo.toml`, which need not equal the tag.
+
+```bash
+git tag 0.8.0 && git push origin 0.8.0
+```
+
+The arm64 Linux and Windows runners are free for public repositories only.
 
 ## Known working power supplies
 If this tool works for you please add your device to this list:

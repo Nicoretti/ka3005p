@@ -1,25 +1,304 @@
-name: Continues Integration
+# LEGAL NOTE:
+# Copyright (C) 2026 Owner of blessini.com (a.k.a Blessia)
+# email: blessia AT blessini.com
+#
+# This program is licenced under the
+#   Apache License Version 2.0, January 2004
+#     http://www.apache.org/licenses/
+#   Licence can be found in the root folder of the repository
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+# END OF NOTE
+
+# Continuous Integration: lint, then build + test + smoke test on 6 native runners
+# (Linux, Windows, macOS - each x64 and arm64), then one universal macOS binary,
+# then one package with a download page (DOWNLOADS.md). On a tag push the package
+# is published as a GitHub Release, with that page as the release text.
+#
+# The smoke test runs WITHOUT hardware here (no power supply on hosted runners).
+# With a supply on your bench, run it locally with --device, see README.md
+# "Smoke tests".
+
+name: CI
 
 on:
+  push:
+    branches: [master, main]
+    tags: ["*"]             # any tag publishes a release named after the tag
   pull_request:
-    branches-ignore:
-      - master
-      - main
-      - gh-pages
+  workflow_dispatch:        # manual run from the Actions tab, on any branch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  MATURIN_SPEC: "maturin>=1.5,<2.0"   # same range as pyproject.toml [build-system]
+  PYTHON_VERSION: "3.12"
 
+defaults:
+  run:
+    shell: bash             # also on Windows (Git Bash), so one script serves all runners
 
 jobs:
-  build-and-test:
-    runs-on: ubuntu-latest
-
+  lint:
+    name: lint (fmt, clippy, script tests)
+    runs-on: ubuntu-24.04
     steps:
-    - uses: actions/checkout@v2
+      - uses: actions/checkout@v7
 
-    - name: Setup Development Environment
-      uses: ./.github/actions/ka3005p-dev
+      - name: Install libudev (serialport crate)
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
 
-    - name: Run all tests
-      run: just test
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          components: rustfmt, clippy
+
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+      - name: cargo clippy (CLI + library)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: cargo clippy (with Python module)
+        run: cargo clippy --all-targets --features python_module -- -D warnings
+
+      - name: Unit tests of the scripts (smoke test, release page)
+        run: python -m unittest discover -s scripts -p "test_*.py" -v
+
+  build-test:
+    name: build + smoke test (${{ matrix.name }})
+    needs: lint
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64,     runner: ubuntu-24.04,     target: x86_64-unknown-linux-gnu }
+          - { name: linux-arm64,   runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { name: windows-x64,   runner: windows-latest,   target: x86_64-pc-windows-msvc }
+          - { name: windows-arm64, runner: windows-11-arm,   target: aarch64-pc-windows-msvc }
+          - { name: macos-x64,     runner: macos-15-intel,   target: x86_64-apple-darwin }
+          # TEMPORARY WORKAROUND (2026-12-03): GitHub-hosted Apple Silicon runners
+          # (macos-15, macos-26, macos-latest) did not pick up our jobs at all - a
+          # GitHub-wide arm64 macOS capacity shortage since November 2026, see
+          # https://github.com/actions/runner-images/issues/15291 . So the arm64 slice
+          # is CROSS-built on Intel: compiled and checked for architecture, but NOT
+          # executed here. The native arm64 smoke test is the opt-in job
+          # "macos-arm64-native" below. To revert once GitHub has capacity again:
+          # runner -> macos-15, delete "cross: true", set macos-universal back to
+          # macos-15 and drop the job "macos-arm64-native".
+          - { name: macos-arm64,   runner: macos-15-intel,   target: aarch64-apple-darwin, cross: true }
+    env:
+      EXE: ${{ startsWith(matrix.runner, 'windows') && '.exe' || '' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install libudev (serialport crate)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          target: ${{ matrix.target }}
+
+      - name: Show toolchain
+        run: |
+          rustc -vV
+          python -c "import platform, sys; print(sys.version, platform.machine())"
+
+      - name: Unit tests
+        if: ${{ !matrix.cross }}
+        run: |
+          cargo test --target ${{ matrix.target }} --all-targets
+          cargo test --target ${{ matrix.target }} --doc
+
+      - name: Unit tests - compile only (cross build, cannot run on this CPU)
+        if: ${{ matrix.cross }}
+        run: cargo test --target ${{ matrix.target }} --all-targets --no-run
+
+      - name: Build CLI (release)
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Build Python wheel
+        # auditwheel warn: on Linux the module links libudev, which manylinux does
+        # not allow; fine for this smoke test, a release would have to repair it.
+        run: |
+          python -m pip install --disable-pip-version-check "$MATURIN_SPEC"
+          maturin build --release --target ${{ matrix.target }} --out dist --auditwheel warn
+
+      - name: Install Python wheel
+        if: ${{ !matrix.cross }}
+        run: python -m pip install --disable-pip-version-check dist/*.whl
+
+      - name: Smoke test (no hardware)
+        if: ${{ !matrix.cross }}
+        run: python scripts/smoke_test.py --cli "target/${{ matrix.target }}/release/ka3005p$EXE" --python
+
+      - name: Architecture check (cross build - not executed here)
+        if: ${{ matrix.cross }}
+        run: |
+          bin="target/${{ matrix.target }}/release/ka3005p"
+          file "$bin"
+          lipo "$bin" -verify_arch arm64
+          ls dist/*.whl
+          ls dist/*.whl | grep -q '_arm64\.whl$' || { echo "::error::no arm64 wheel in dist/"; exit 1; }
+          echo "::warning::macOS arm64 is cross-built on Intel and NOT executed in this run (temporary workaround, see ci.yml)"
+
+      - name: Stage artifacts
+        run: |
+          mkdir -p out
+          cp "target/${{ matrix.target }}/release/ka3005p$EXE" "out/ka3005p-${{ matrix.target }}$EXE"
+          cp dist/*.whl out/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ka3005p-${{ matrix.name }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+
+  macos-universal:
+    name: macOS universal binary (x64 + arm64)
+    needs: build-test
+    # TEMPORARY WORKAROUND (2026-12-03): Intel instead of macos-15 (arm64), which
+    # GitHub does not assign at the moment - see the comment at the macos-arm64 leg.
+    # On Intel the smoke test runs the x64 slice; the arm64 slice is only verified
+    # with lipo.
+    runs-on: macos-15-intel
+    env:
+      UNIVERSAL: ka3005p-universal-apple-darwin   # file name expected by make_release_page.py
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ka3005p-macos-*
+          path: in
+          merge-multiple: true
+
+      - name: Combine with lipo
+        run: |
+          lipo -create -output "$UNIVERSAL" \
+            in/ka3005p-x86_64-apple-darwin in/ka3005p-aarch64-apple-darwin
+          chmod +x "$UNIVERSAL"
+          lipo -info "$UNIVERSAL"
+          lipo "$UNIVERSAL" -verify_arch x86_64 arm64
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Smoke test universal binary (the slice native to this runner, no hardware)
+        run: python scripts/smoke_test.py --cli "./$UNIVERSAL"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ka3005p-macos-universal
+          path: ${{ env.UNIVERSAL }}
+          if-no-files-found: error
+          retention-days: 14
+
+  # TEMPORARY (2026-12-03), part of the arm64 macOS workaround above: the native
+  # arm64 smoke test of the cross-built CLI and wheel. OFF by default, because a job
+  # that GitHub never assigns a machine keeps the whole run pending for hours.
+  # Switch on: repository variable MACOS_ARM64_RUNNER = macos-15 (Settings ->
+  # Secrets and variables -> Actions -> Variables). Not needed by "package", so it
+  # never blocks a release.
+  macos-arm64-native:
+    name: native arm64 smoke test (opt-in)
+    needs: build-test
+    if: ${{ vars.MACOS_ARM64_RUNNER != '' }}
+    runs-on: ${{ vars.MACOS_ARM64_RUNNER }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ka3005p-macos-arm64
+          path: in
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Python wheel
+        run: python -m pip install --disable-pip-version-check in/*.whl
+
+      - name: Smoke test (no hardware)
+        run: |
+          chmod +x in/ka3005p-aarch64-apple-darwin
+          python scripts/smoke_test.py --cli in/ka3005p-aarch64-apple-darwin --python
+
+  package:
+    name: package + download page
+    needs: [build-test, macos-universal]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write       # only the release step needs it, on tag pushes
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ka3005p-*
+          path: in
+          merge-multiple: true
+
+      # The tag decides WHAT is released and names the release; it need not equal the
+      # Cargo.toml version (maintainer's decision, 2026-12-03). File names, wheels and
+      # `ka3005p --version` keep the Cargo.toml version.
+      - name: Version from Cargo.toml, tag from the push
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          test -n "$version" || { echo "::error::no version in Cargo.toml"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Collect files and write DOWNLOADS.md
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          python3 scripts/make_release_page.py --in in --out release \
+            --version "$VERSION" --repo "$GITHUB_REPOSITORY" ${TAG:+--tag "$TAG"}
+          ls -l release
+          cat release/DOWNLOADS.md >> "$GITHUB_STEP_SUMMARY"   # the page, on this run's summary
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ka3005p-${{ steps.version.outputs.version }}-all-platforms
+          path: release/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release (tag pushes only)
+        if: steps.version.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" release/* --clobber
+            gh release edit "$TAG" --notes-file release/DOWNLOADS.md
+          else
+            gh release create "$TAG" release/* --verify-tag \
+              --title "ka3005p $TAG" --notes-file release/DOWNLOADS.md
+          fi
