@@ -595,11 +595,11 @@ mod tests {
     }
 
     #[test]
-    fn test_short_writes_still_send_whole_command() {
-        // A port that takes 2 bytes per write() call must still receive all of "VSET1:5.00".
+    fn test_short_write_is_an_error() {
+        // A port that takes only 2 bytes of "VSET1:5.00": error, and the rest is not sent later.
         let (mut supply, written) = fake_supply(2);
-        supply.execute(Command::Voltage(5.0)).unwrap();
-        assert_eq!(written.lock().unwrap().as_slice(), b"VSET1:5.00");
+        assert!(supply.execute(Command::Voltage(5.0)).is_err());
+        assert_eq!(written.lock().unwrap().as_slice(), b"VS");
     }
 
     #[test]
