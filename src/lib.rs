@@ -371,7 +371,7 @@ impl Ka3005p {
     fn run_command(&mut self, command: &str) -> anyhow::Result<Vec<u8>> {
         let bytes = command.as_bytes();
         debug!("Sending command: {}", command);
-        if !self.serial.write(bytes)? == bytes.len() {
+        if self.serial.write(bytes)? != bytes.len() {
             return Err(anyhow::anyhow!("Could not write command"));
         }
         self.serial.flush()?;
@@ -474,5 +474,138 @@ mod tests {
             String::from(Command::Current(4.0)),
             "ISET1:4.000".to_string()
         );
+    }
+
+    //**************************************************************
+    // FakePort
+    //**************************************************************
+    /// Serial port stand-in: accepts at most `max_write` bytes per write() call,
+    /// records them in `written`, and answers every read with a timeout (no reply).
+    struct FakePort {
+        max_write: usize,
+        written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    impl io::Write for FakePort {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.max_write);
+            self.written.lock().unwrap().extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl io::Read for FakePort {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::TimedOut.into())
+        }
+    }
+
+    impl serialport::SerialPort for FakePort {
+        fn name(&self) -> Option<String> {
+            None
+        }
+        fn baud_rate(&self) -> serialport::Result<u32> {
+            Ok(9600)
+        }
+        fn data_bits(&self) -> serialport::Result<serialport::DataBits> {
+            Ok(serialport::DataBits::Eight)
+        }
+        fn flow_control(&self) -> serialport::Result<serialport::FlowControl> {
+            Ok(serialport::FlowControl::None)
+        }
+        fn parity(&self) -> serialport::Result<serialport::Parity> {
+            Ok(serialport::Parity::None)
+        }
+        fn stop_bits(&self) -> serialport::Result<serialport::StopBits> {
+            Ok(serialport::StopBits::One)
+        }
+        fn timeout(&self) -> time::Duration {
+            time::Duration::from_millis(60)
+        }
+        fn set_baud_rate(&mut self, _: u32) -> serialport::Result<()> {
+            Ok(())
+        }
+        fn set_data_bits(&mut self, _: serialport::DataBits) -> serialport::Result<()> {
+            Ok(())
+        }
+        fn set_flow_control(&mut self, _: serialport::FlowControl) -> serialport::Result<()> {
+            Ok(())
+        }
+        fn set_parity(&mut self, _: serialport::Parity) -> serialport::Result<()> {
+            Ok(())
+        }
+        fn set_stop_bits(&mut self, _: serialport::StopBits) -> serialport::Result<()> {
+            Ok(())
+        }
+        fn set_timeout(&mut self, _: time::Duration) -> serialport::Result<()> {
+            Ok(())
+        }
+        fn write_request_to_send(&mut self, _: bool) -> serialport::Result<()> {
+            Ok(())
+        }
+        fn write_data_terminal_ready(&mut self, _: bool) -> serialport::Result<()> {
+            Ok(())
+        }
+        fn read_clear_to_send(&mut self) -> serialport::Result<bool> {
+            Ok(false)
+        }
+        fn read_data_set_ready(&mut self) -> serialport::Result<bool> {
+            Ok(false)
+        }
+        fn read_ring_indicator(&mut self) -> serialport::Result<bool> {
+            Ok(false)
+        }
+        fn read_carrier_detect(&mut self) -> serialport::Result<bool> {
+            Ok(false)
+        }
+        fn bytes_to_read(&self) -> serialport::Result<u32> {
+            Ok(0)
+        }
+        fn bytes_to_write(&self) -> serialport::Result<u32> {
+            Ok(0)
+        }
+        fn clear(&self, _: serialport::ClearBuffer) -> serialport::Result<()> {
+            Ok(())
+        }
+        fn try_clone(&self) -> serialport::Result<Box<dyn serialport::SerialPort>> {
+            Err(serialport::Error::new(
+                serialport::ErrorKind::Unknown,
+                "FakePort cannot be cloned",
+            ))
+        }
+        fn set_break(&self) -> serialport::Result<()> {
+            Ok(())
+        }
+        fn clear_break(&self) -> serialport::Result<()> {
+            Ok(())
+        }
+    }
+    // FakePort END ************************************************
+
+    fn fake_supply(max_write: usize) -> (Ka3005p, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+        let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let port = FakePort {
+            max_write,
+            written: written.clone(),
+        };
+        (Ka3005p::new_from_serial(Box::new(port)).unwrap(), written)
+    }
+
+    #[test]
+    fn test_short_write_is_an_error() {
+        // A port that takes only 2 bytes of "VSET1:5.00": error, and the rest is not sent later.
+        let (mut supply, written) = fake_supply(2);
+        assert!(supply.execute(Command::Voltage(5.0)).is_err());
+        assert_eq!(written.lock().unwrap().as_slice(), b"VS");
+    }
+
+    #[test]
+    fn test_port_accepting_nothing_is_an_error() {
+        let (mut supply, written) = fake_supply(0);
+        assert!(supply.execute(Command::Voltage(5.0)).is_err());
+        assert!(written.lock().unwrap().is_empty());
     }
 }

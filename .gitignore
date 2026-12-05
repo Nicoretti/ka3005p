@@ -6,3 +6,6 @@ target/
 RND_320-KA3000-COMMANDS.pdf
 RND_320-KA3000-User-Manual.pdf
 
+scripts/__pycache__/
+python/ka3005p/__pycache__/
+python/ka3005p/ka3005p.cp312-win_amd64.pyd
